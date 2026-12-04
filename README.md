@@ -7,6 +7,7 @@ local RunService = game:GetService("RunService")
 local Workspace = game:GetService("Workspace")
 local Lighting = game:GetService("Lighting")
 local TweenService = game:GetService("TweenService")
+local ProximityPromptService = game:GetService("ProximityPromptService")
 
 local localPlayer = Players.LocalPlayer
 local playerGui = localPlayer:WaitForChild("PlayerGui")
@@ -14,13 +15,13 @@ local playerGui = localPlayer:WaitForChild("PlayerGui")
 local CONFIG = {
 	HubTitle = "Lumin Hub",
 	HubSubtitle = "ESP & Visual",
-	HubVersion = "v4.1",
-	TitleFont = Enum.Font.Michroma, -- fonte do nome do hub (ex.: Oswald, Jura, Sarpanch, Bangers, Arcade, SciFi)
-	TitleSize = 11,                 -- tamanho do nome (fontes largas como Michroma pedem número menor)
-	WelcomeEnabled = true,   -- animação de boas-vindas ao abrir o script (false = desliga)
-	WelcomeSeconds = 2.2,    -- quanto tempo a animação fica na tela
-	WelcomeText = "Bem-vindo", -- texto grande da animação
-	ToggleKey = Enum.KeyCode.RightShift, -- Tecla para ocultar/mostrar o hub
+	HubVersion = "v4.2",
+	TitleFont = Enum.Font.Michroma,
+	TitleSize = 11,
+	WelcomeEnabled = true,
+	WelcomeSeconds = 2.2,
+	WelcomeText = "Bem-vindo",
+	ToggleKey = Enum.KeyCode.RightShift,
 	EspOutlineTransparency = 0,
 	EspMaxDistance = 220,
 	EspScanChunkSize = 110,
@@ -33,41 +34,25 @@ local CONFIG = {
 	UltraBlackAuraColor = Color3.fromRGB(10, 10, 12),
 	UltraBlackTagColor = Color3.fromRGB(255, 255, 255),
 
-	-- Itens a partir deste valor ficam DOURADOS, grandes e com $ dos dois lados
 	GoldValueMin = 4000,
 	GoldColor = Color3.fromRGB(255, 200, 30),
 
-	-- Nomes que SEMPRE ficam vermelhos (criaturas), mesmo que o jogo trate como jogador.
-	-- Escreva em minúsculas, entre aspas e separados por vírgula. Ex.: { "robi", "outronome" }
 	CreatureNames = {},
-
-	-- Depois de reconhecida, a criatura continua vermelha por pelo menos este tempo (segundos),
-	-- para o ESP dela não piscar nem sumir quando o reconhecimento falha por um instante.
 	CreatureStickySeconds = 6,
-
-	-- true = o ESP da criatura aparece em qualquer distância (ignora o controle "Distância do ESP")
 	CreatureIgnoreDistance = false,
-
-	-- O Roblox só desenha ~31 bordas (Highlight) ao mesmo tempo. Este é o limite usado pelo script:
-	-- criaturas e jogadores têm prioridade sobre os itens.
 	MaxHighlights = 30,
-
-	-- Personagem com altura maior que isso (em studs) é tratado como criatura.
-	-- Avatares normais têm uns 5 a 8. Coloque 0 para desligar essa regra.
 	CreatureMinHeight = 9,
-
-	-- Fundo escuro atrás dos nomes: quanto MAIOR o número, mais transparente (0.12 = só um pouquinho)
 	TagBgBoost = 0.12,
-
-	-- Tamanho das tags conforme a distância:
-	-- até TagScaleRefDistance studs ela fica no tamanho normal; mais longe disso ela vai diminuindo
 	TagScaleRefDistance = 60,
-	-- menor tamanho possível (0.5 = metade do tamanho normal)
 	TagMinScale = 0.5,
 
 	-- Auto-clique perto de criatura
-	AutoClickDistance = 15,   -- distância (studs) para começar a clicar
-	AutoClickInterval = 0.08  -- tempo entre cliques (segundos)
+	AutoClickDistance = 15,
+	AutoClickInterval = 0.08,
+
+	-- Automação de coleta de loot/itens (até 4x)
+	FastPickupMultiplier = 4, -- 1, 2, 3 ou 4
+	AutoPickupRange = 14      -- distância (studs) para auto-pegar quando ativado
 }
 
 local KNOWN_MONSTERS = {
@@ -81,13 +66,15 @@ local KNOWN_MONSTERS = {
 }
 
 local state = {
-	espEnabled = false,   -- true quando QUALQUER categoria do ESP está ligada
+	espEnabled = false,
 	espLoot = false,
 	espPlayers = false,
 	espCreatures = false,
-	autoClickCreature = false, -- clica na tela quando uma criatura está perto
+	autoClickCreature = false,
+	fastPickupEnabled = false,
+	autoPickupNearby = false,
 	fullbrightEnabled = false,
-	exitHotkeyEnabled = false, -- opção do hub: Shift + Backspace descarrega o script
+	exitHotkeyEnabled = false,
 	unloaded = false
 }
 
@@ -109,7 +96,6 @@ local function trackConn(conn)
 	return conn
 end
 
--- Aplica a transparência extra no fundo escuro das tags
 local function tagBg(base)
 	return math.clamp(base + CONFIG.TagBgBoost, 0, 1)
 end
@@ -211,7 +197,7 @@ local function createOutlineEsp(adornee, anchorPart, text, color, sizeX, sizeY, 
 		billboard = billboard,
 		label = label,
 		part = anchorPart,
-		baseW = sizeX or 100, -- tamanho "normal" da tag (usado para diminuir de longe)
+		baseW = sizeX or 100,
 		baseH = sizeY or 20
 	}
 end
@@ -224,7 +210,6 @@ local function destroyEspEntry(entry)
 	if entry.billboard then entry.billboard:Destroy() end
 end
 
--- Define o tamanho normal da tag (a escala por distância é aplicada em cima dele)
 local function setBaseSize(entry, w, h)
 	entry.baseW = w
 	entry.baseH = h
@@ -380,7 +365,7 @@ local function inspectPromptItem(prompt)
 end
 
 -- ==========================================
--- ESP (PLAYERS + CRIATURAS + LOOT) - CADA UM LIGA/DESLIGA SOZINHO
+-- ESP (PLAYERS + CRIATURAS + LOOT)
 -- ==========================================
 local function clearPlayerEsp(player)
 	local entry = trackedPlayers[player]
@@ -390,10 +375,7 @@ local function clearPlayerEsp(player)
 	end
 end
 
--- Detecta quando o "personagem" de um jogador na verdade é uma criatura
--- (ex.: jogador controlando um monstro, ou personagem com nome de monstro, ou time de monstros)
 local CREATURE_TEAM_WORDS = { "monster", "creature", "entity", "enemy", "beast", "killer", "monstro", "criatura" }
-
 local CREATURE_WORDS = { "entity", "monster", "creature", "beast", "enemy", "killer", "monstro", "criatura" }
 
 local function textHasCreatureWord(text)
@@ -410,7 +392,6 @@ local function isTruthyValue(value)
 	return value ~= nil and value ~= false and value ~= 0 and value ~= ""
 end
 
--- Procura "pistas" de criatura nas informações guardadas num objeto (atributos e valores dentro dele)
 local function instanceSignalsCreature(inst)
 	if not inst then return false end
 
@@ -444,11 +425,9 @@ local function getCharacterHeight(char)
 	return nil
 end
 
--- Lista as pistas de que ESTE jogador é a criatura
 local function getCreatureSignals(player, char, height)
 	local sig = {}
 
-	-- nomes que você mandou ficar vermelhos (sempre vale)
 	local names = { player.Name:lower(), player.DisplayName:lower(), char.Name:lower() }
 	for _, listed in ipairs(CONFIG.CreatureNames) do
 		local lowerListed = tostring(listed):lower()
@@ -502,8 +481,6 @@ local function getCreatureSignals(player, char, height)
 	return sig
 end
 
--- Decide quem é criatura olhando TODOS os jogadores juntos.
--- Uma pista que marca quase todo mundo é ignorada (criatura é a exceção, não a regra).
 local creatureCache = {}
 local creatureSignalText = {}
 local creatureLastSeen = {}
@@ -529,7 +506,6 @@ local function computeCreatureCache(force)
 		end
 	end
 
-	-- pista relativa: bem mais alto que os outros jogadores
 	for plr, info in pairs(list) do
 		if info.height then
 			local others = {}
@@ -568,14 +544,13 @@ local function computeCreatureCache(force)
 		if isCreature then
 			creatureLastSeen[plr] = now
 		elseif creatureLastSeen[plr] and now - creatureLastSeen[plr] < CONFIG.CreatureStickySeconds then
-			isCreature = true -- ainda dentro do tempo de "memória": continua criatura
+			isCreature = true
 		end
 		creatureCache[plr] = isCreature
 		creatureSignalText[plr] = #parts > 0 and table.concat(parts, " ") or "nenhuma"
 	end
 end
 
--- Texto do painel de diagnóstico: mostra o que o script enxerga de cada jogador
 local function attrString(inst)
 	if not inst then return "-" end
 	local parts = {}
@@ -639,7 +614,6 @@ local function updatePlayerEsp(player)
 		return
 	end
 
-	-- criatura (vermelho) ou jogador normal (azul)?
 	local creature = isCreatureCharacter(player, char)
 	if (creature and not state.espCreatures) or (not creature and not state.espPlayers) then
 		clearPlayerEsp(player)
@@ -648,7 +622,7 @@ local function updatePlayerEsp(player)
 
 	local entry = trackedPlayers[player]
 	if entry and entry.isCreature ~= creature then
-		clearPlayerEsp(player) -- mudou de jogador para criatura (ou o contrário): refaz com a cor certa
+		clearPlayerEsp(player)
 		entry = nil
 	end
 
@@ -876,7 +850,6 @@ local function refreshTableVisibility(mapTable, myRootPos, ignoreDistance)
 		if broken or (typeof(key) == "Instance" and not key.Parent) then
 			destroyEspEntry(entry)
 			mapTable[key] = nil
-			-- criatura do mapa que ainda existe, mas perdeu a peça/borda: recria o ESP dela
 			if mapTable == trackedMonsters and typeof(key) == "Instance" and key.Parent then
 				table.insert(toRebuild, key)
 			end
@@ -908,8 +881,6 @@ local function refreshTableVisibility(mapTable, myRootPos, ignoreDistance)
 	end
 end
 
--- O Roblox só desenha ~31 bordas (Highlight) ao mesmo tempo; as que passam disso simplesmente somem.
--- Aqui garantimos que criaturas e jogadores fiquem com a borda e os itens de menor valor percam primeiro.
 local function enforceHighlightBudget(myPos)
 	local list = {}
 
@@ -941,7 +912,6 @@ local function enforceHighlightBudget(myPos)
 	end
 end
 
--- Diminui o tamanho das tags (nome + fundo) conforme o alvo fica mais longe
 local function updateTagScales(mapTable, myPos)
 	for _, entry in pairs(mapTable) do
 		local part = entry.part
@@ -1019,7 +989,6 @@ local function clearAllEsp()
 	for plr in pairs(trackedPlayers) do clearPlayerEsp(plr) end
 end
 
--- Liga o sistema se QUALQUER categoria estiver ativa; limpa as categorias desligadas
 local function setESP(enabled)
 	if state.unloaded then return end
 	state.espEnabled = enabled
@@ -1047,7 +1016,6 @@ local function setESP(enabled)
 	isScanning = false
 
 	if enabled then
-		-- remove o que foi desligado
 		if not state.espLoot then
 			for rootObj in pairs(trackedItems) do clearItemEsp(rootObj) end
 		end
@@ -1142,7 +1110,6 @@ local function setESP(enabled)
 			end
 		end)
 
-		-- atualiza o tamanho das tags várias vezes por segundo (para diminuir suave de longe)
 		espScaleThread = task.spawn(function()
 			while state.espEnabled and not state.unloaded do
 				local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
@@ -1160,7 +1127,6 @@ local function setESP(enabled)
 	end
 end
 
--- Liga/desliga uma categoria específica (loot, players ou criatura)
 local function setEspCategory(key, value)
 	if state.unloaded then return end
 	state[key] = value
@@ -1168,30 +1134,221 @@ local function setEspCategory(key, value)
 end
 
 -- ==========================================
+-- AUTOMAÇÃO: COLETA RÁPIDA (ATÉ 4X) + AUTO-PEGAR PERTO
+-- ==========================================
+local FastPickup = {}
+do
+	local originalHold = {} -- [ProximityPrompt] = number
+	local watcherConn = nil
+	local autoThread = nil
+	local activeHolding = {} -- [ProximityPrompt] = true
+
+	local function getEffectiveMult()
+		if not state.fastPickupEnabled or state.unloaded then
+			return 1
+		end
+		return math.clamp(CONFIG.FastPickupMultiplier or 1, 1, 4)
+	end
+
+	local function applyToPrompt(prompt)
+		if not prompt or not prompt:IsA("ProximityPrompt") then return end
+		if originalHold[prompt] == nil then
+			originalHold[prompt] = prompt.HoldDuration
+		end
+		local base = originalHold[prompt]
+		if base <= 0 then
+			prompt.HoldDuration = 0
+			return
+		end
+		local mult = getEffectiveMult()
+		prompt.HoldDuration = math.max(0.01, base / mult)
+	end
+
+	local function restorePrompt(prompt)
+		if not prompt then return end
+		local base = originalHold[prompt]
+		if base ~= nil then
+			pcall(function()
+				if prompt.Parent then
+					prompt.HoldDuration = base
+				end
+			end)
+			originalHold[prompt] = nil
+		end
+	end
+
+	local function refreshAllPrompts()
+		for prompt, base in pairs(originalHold) do
+			if not prompt or not prompt.Parent then
+				originalHold[prompt] = nil
+			else
+				local mult = getEffectiveMult()
+				prompt.HoldDuration = (base <= 0) and 0 or math.max(0.01, base / mult)
+			end
+		end
+
+		if state.fastPickupEnabled and not state.unloaded then
+			for _, desc in ipairs(Workspace:GetDescendants()) do
+				if desc:IsA("ProximityPrompt") then
+					applyToPrompt(desc)
+				end
+			end
+		end
+	end
+
+	local function getPromptPos(prompt)
+		local parent = prompt.Parent
+		if not parent then return nil end
+		if parent:IsA("BasePart") then
+			return parent.Position
+		elseif parent:IsA("Attachment") then
+			return parent.WorldPosition
+		elseif parent:IsA("Model") then
+			local anchor = getAnchorPart(parent)
+			return anchor and anchor.Position or nil
+		end
+		return nil
+	end
+
+	local function startAutoNearbyLoop()
+		if autoThread then
+			task.cancel(autoThread)
+			autoThread = nil
+		end
+
+		autoThread = task.spawn(function()
+			while state.autoPickupNearby and not state.unloaded do
+				local root = localPlayer.Character and localPlayer.Character:FindFirstChild("HumanoidRootPart")
+				if root then
+					local myPos = root.Position
+					local maxDist = CONFIG.AutoPickupRange or 14
+
+					for prompt, _ in pairs(originalHold) do
+						if not prompt or not prompt.Parent then
+							originalHold[prompt] = nil
+							activeHolding[prompt] = nil
+						elseif prompt.Enabled then
+							local pPos = getPromptPos(prompt)
+							local dist = pPos and (pPos - myPos).Magnitude or math.huge
+							local inRange = dist <= math.min(maxDist, prompt.MaxActivationDistance + 4)
+
+							if inRange and not activeHolding[prompt] then
+								activeHolding[prompt] = true
+								pcall(function()
+									prompt:InputHoldBegin()
+								end)
+							elseif not inRange and activeHolding[prompt] then
+								activeHolding[prompt] = false
+								pcall(function()
+									prompt:InputHoldEnd()
+								end)
+							end
+						elseif activeHolding[prompt] then
+							activeHolding[prompt] = false
+							pcall(function()
+								prompt:InputHoldEnd()
+							end)
+						end
+					end
+				end
+				task.wait(0.08)
+			end
+
+			for prompt, isH in pairs(activeHolding) do
+				if isH and prompt and prompt.Parent then
+					pcall(function() prompt:InputHoldEnd() end)
+				end
+				activeHolding[prompt] = nil
+			end
+		end)
+	end
+
+	local function ensureWatcher()
+		if watcherConn then return end
+		watcherConn = trackConn(Workspace.DescendantAdded:Connect(function(desc)
+			if state.unloaded then return end
+			if desc:IsA("ProximityPrompt") and state.fastPickupEnabled then
+				task.defer(function()
+					if state.fastPickupEnabled and not state.unloaded and desc.Parent then
+						applyToPrompt(desc)
+					end
+				end)
+			end
+		end))
+	end
+
+	function FastPickup.setEnabled(enabled)
+		if state.unloaded then return end
+		state.fastPickupEnabled = enabled
+		ensureWatcher()
+		if enabled then
+			refreshAllPrompts()
+		else
+			for prompt in pairs(originalHold) do
+				restorePrompt(prompt)
+			end
+		end
+	end
+
+	function FastPickup.setMultiplier(mult)
+		if state.unloaded then return end
+		CONFIG.FastPickupMultiplier = math.clamp(mult or 1, 1, 4)
+		if state.fastPickupEnabled then
+			refreshAllPrompts()
+		end
+	end
+
+	function FastPickup.setAutoNearby(enabled)
+		if state.unloaded then return end
+		state.autoPickupNearby = enabled
+		if enabled then
+			ensureWatcher()
+			if not state.fastPickupEnabled then
+				FastPickup.setEnabled(true)
+			else
+				refreshAllPrompts()
+			end
+			startAutoNearbyLoop()
+		elseif autoThread then
+			task.cancel(autoThread)
+			autoThread = nil
+		end
+	end
+
+	function FastPickup.cleanup()
+		state.fastPickupEnabled = false
+		state.autoPickupNearby = false
+		if autoThread then
+			task.cancel(autoThread)
+			autoThread = nil
+		end
+		for prompt in pairs(originalHold) do
+			restorePrompt(prompt)
+		end
+	end
+end
+
+-- ==========================================
 -- AUTO-CLIQUE PERTO DE CRIATURA
 -- ==========================================
 local AutoClick = {}
 do
-	-- VirtualInputManager pode não existir em alguns executores: pega com proteção
 	local vim = nil
 	pcall(function() vim = game:GetService("VirtualInputManager") end)
 	local thread = nil
 
 	local function doClick()
-		-- 1) ferramenta equipada (a maioria dos jogos de ataque usa isso)
 		local char = localPlayer.Character
 		local tool = char and char:FindFirstChildOfClass("Tool")
 		if tool then
 			pcall(function() tool:Activate() end)
 		end
 
-		-- 2) clique do executor, se existir
 		if typeof(mouse1click) == "function" then
 			pcall(mouse1click)
 			return
 		end
 
-		-- 3) clique virtual na posição atual do mouse
 		if vim then
 			local pos = UserInputService:GetMouseLocation()
 			pcall(function()
@@ -1338,7 +1495,7 @@ end
 local function unloadScript()
 	if state.unloaded then return end
 
-	-- primeiro desliga e limpa tudo (as funções abaixo não rodam depois de "unloaded = true")
+	FastPickup.cleanup()
 	AutoClick.set(false)
 	state.espLoot = false
 	state.espPlayers = false
@@ -1348,8 +1505,6 @@ local function unloadScript()
 
 	state.unloaded = true
 
-	-- (sem varrer o Workspace inteiro aqui: isso travava o jogo. Tudo o que o script criou
-	--  já foi apagado pelas listas de rastreio acima, então só limpamos o que ainda está nelas.)
 	for _, mapTable in ipairs({ trackedItems, trackedMonsters, trackedPlayers }) do
 		for key, entry in pairs(mapTable) do
 			destroyEspEntry(entry)
@@ -1541,7 +1696,6 @@ local function create(class, props, children)
 	return inst
 end
 
--- cantos pequenos = visual quadradinho
 local function corner(radius)
 	return create("UICorner", { CornerRadius = UDim.new(0, radius) })
 end
@@ -1555,9 +1709,6 @@ local function stroke(color, thickness, transparency)
 	})
 end
 
--- ------------------------------------------
--- Registro dos elementos que mudam de cor com o tema
--- ------------------------------------------
 local themeAppliers = {}
 
 local function bind(inst, prop, source)
@@ -1624,8 +1775,8 @@ screenGui = create("ScreenGui", {
 })
 
 local WIN_W = 600
-local WIN_H = 320
-local SIDEBAR_W = 140
+local WIN_H = 330
+local SIDEBAR_W = 145
 local TOPBAR_H = 46
 local BUBBLE_SIZE = 54
 local minimized = false
@@ -1667,7 +1818,6 @@ local panel = create("CanvasGroup", {
 }, { corner(5) })
 bind(panel, "BackgroundColor3", "Bg")
 
--- degradê de fundo
 local glowGradient = create("UIGradient", { Rotation = 90 })
 create("Frame", {
 	Name = "Glow",
@@ -1681,7 +1831,6 @@ onTheme(function()
 	glowGradient.Color = ColorSequence.new(THEME.GradTop, THEME.GradBottom)
 end)
 
--- borda fina da janela
 local borderStroke = stroke(THEME.Accent, 1.5, 0.55)
 create("Frame", {
 	Name = "Border",
@@ -1911,12 +2060,14 @@ end
 local TABS = {
 	{ key = "home", label = "Home" },
 	{ key = "esp", label = "ESP" },
+	{ key = "automation", label = "Automação" },
 	{ key = "visual", label = "Visual" },
 	{ key = "settings", label = "Config" },
 }
 
 local homePage = makePage("home")
 local espPage = makePage("esp")
+local automationPage = makePage("automation")
 local visualPage = makePage("visual")
 local settingsPage = makePage("settings")
 
@@ -1924,12 +2075,14 @@ local settingsPage = makePage("settings")
 -- ÍCONES DAS ABAS (desenhados com Frames)
 -- ==========================================
 local ICON_GLOW = {
-	esp = Color3.fromRGB(0, 220, 255),    -- olho: ciano
-	visual = Color3.fromRGB(255, 205, 70), -- sol: dourado
+	esp = Color3.fromRGB(0, 220, 255),        -- olho: ciano
+	automation = Color3.fromRGB(80, 240, 160), -- raio: verde-água brilhante
+	visual = Color3.fromRGB(255, 205, 70),     -- sol: dourado
 }
 
 local function iconActive(key)
 	if key == "esp" then return state.espEnabled end
+	if key == "automation" then return state.fastPickupEnabled or state.autoPickupNearby or state.autoClickCreature end
 	if key == "visual" then return state.fullbrightEnabled end
 	return false
 end
@@ -2028,6 +2181,11 @@ local function makeIcon(parent, kind, opts)
 	elseif kind == "esp" then
 		addRing(C, C, 16, 10, 1.6, 100)
 		addFill(C, C, 4, 4, 100, 0, 0.5)
+	elseif kind == "automation" then
+		-- raio estilizado com duas barras inclinadas + núcleo
+		addFill(C - 1.5, C - 2.5, 3, 7, 1, 24)
+		addFill(C + 1.5, C + 2.5, 3, 7, 1, 24)
+		addFill(C, C, 4, 3, 1, -18, 0.6)
 	elseif kind == "visual" then
 		addFill(C, C, 6, 6, 100)
 		addRadial(8, 6.5, 2, 3)
@@ -2104,7 +2262,7 @@ for i, tab in ipairs(TABS) do
 		Position = UDim2.new(0, 34, 0, 0),
 		BackgroundTransparency = 1,
 		Text = tab.label,
-		TextSize = 13,
+		TextSize = 12,
 		Font = Enum.Font.GothamSemibold,
 		TextXAlignment = Enum.TextXAlignment.Left,
 		Parent = btn,
@@ -2260,7 +2418,81 @@ local function makeButtonRow(parent, order, title, callback)
 	trackConn(clicker.MouseButton1Click:Connect(callback))
 end
 
--- Seletor de temas em grade (3 colunas x 2 linhas) com preview da cor
+local function makeSegmentedRow(parent, order, title, options, getFn, setFn)
+	local count = #options
+	local row = makeCard(parent, order, 44, title .. "Row")
+
+	local label = create("TextLabel", {
+		Size = UDim2.new(0, 130, 1, 0),
+		Position = UDim2.new(0, 14, 0, 0),
+		BackgroundTransparency = 1,
+		Text = title,
+		TextSize = 13,
+		Font = Enum.Font.GothamSemibold,
+		TextXAlignment = Enum.TextXAlignment.Left,
+		Parent = row,
+	})
+	bind(label, "TextColor3", "Text")
+
+	local track = create("Frame", {
+		Size = UDim2.new(0, 170, 0, 26),
+		Position = UDim2.new(1, -182, 0.5, -13),
+		BorderSizePixel = 0,
+		Parent = row,
+	}, { corner(3) })
+	bind(track, "BackgroundColor3", "SubRow")
+
+	local indicator = create("Frame", {
+		Size = UDim2.new(1 / count, -4, 1, -4),
+		Position = UDim2.new(0, 2, 0, 2),
+		BorderSizePixel = 0,
+		ZIndex = 2,
+		Parent = track,
+	}, { corner(2) })
+	bind(indicator, "BackgroundColor3", "Accent")
+
+	local labels = {}
+
+	local function refresh(animate)
+		local selected = getFn()
+		local index = 1
+		for i, option in ipairs(options) do
+			if option.key == selected then
+				index = i
+			end
+		end
+		local info = animate and SMOOTH or TweenInfo.new(0)
+		tween(indicator, info, { Position = UDim2.new((index - 1) / count, 2, 0, 2) })
+		for key, btn in pairs(labels) do
+			tween(btn, info, { TextColor3 = (key == selected) and Color3.new(1, 1, 1) or THEME.SubText })
+		end
+	end
+
+	for i, option in ipairs(options) do
+		local btn = create("TextButton", {
+			Size = UDim2.new(1 / count, 0, 1, 0),
+			Position = UDim2.new((i - 1) / count, 0, 0, 0),
+			BackgroundTransparency = 1,
+			Text = option.label,
+			TextSize = 11,
+			Font = Enum.Font.GothamBold,
+			AutoButtonColor = false,
+			ZIndex = 3,
+			Parent = track,
+		})
+		labels[option.key] = btn
+		trackConn(btn.MouseButton1Click:Connect(function()
+			setFn(option.key)
+			refresh(true)
+		end))
+	end
+
+	refresh(false)
+	onTheme(function(animate)
+		refresh(animate)
+	end)
+end
+
 local function makeThemeGridRow(parent, order, title, themeKeys, getFn, setFn)
 	local cols = 3
 	local rows = math.ceil(#themeKeys / cols)
@@ -2342,7 +2574,6 @@ local function makeThemeGridRow(parent, order, title, themeKeys, getFn, setFn)
 			local btnStroke = stroke(THEME.Stroke, 1, THEME.StrokeAlpha)
 			btnStroke.Parent = btn
 
-			-- bolinha mostrando o degradê do tema
 			local swatch = create("Frame", {
 				Size = UDim2.new(0, 12, 0, 12),
 				Position = UDim2.new(0, 8, 0.5, -6),
@@ -2391,7 +2622,6 @@ local function makeThemeGridRow(parent, order, title, themeKeys, getFn, setFn)
 	end)
 end
 
--- Controle deslizante (distância do ESP / do auto-clique)
 local function makeSliderRow(parent, order, title, minV, maxV, getValue, setValue)
 	local row = makeCard(parent, order, 58, "SliderRow")
 
@@ -2496,7 +2726,6 @@ local function makeSliderRow(parent, order, title, minV, maxV, getValue, setValu
 	end))
 end
 
--- Contadores ao vivo (itens / criaturas / jogadores rastreados)
 local function makeStatsRow(parent, order)
 	local row = makeCard(parent, order, 50, "StatsRow")
 
@@ -2727,8 +2956,11 @@ local playersValue, playersBar = makeStatCard(statsRow, 3, "SERVER", 15, true)
 
 local featureRow = makeHorizontalRow(homePage, 2, 118)
 local espCardDesc = makeFeatureCard(featureRow, 1, "ESP", "Loot, criaturas e players", "esp")
-local visualCardDesc = makeFeatureCard(featureRow, 2, "Visual", "Fullbright desligado", "visual")
-makeFeatureCard(featureRow, 3, "Config", "Tema, atalhos e diagnóstico", "settings")
+local autoCardDesc = makeFeatureCard(featureRow, 2, "Automação", "Coleta até 4x e auto-pegar", "automation")
+local visualCardDesc = makeFeatureCard(featureRow, 3, "Visual", "Fullbright desligado", "visual")
+
+local featureRow2 = makeHorizontalRow(homePage, 3, 118)
+makeFeatureCard(featureRow2, 1, "Config", "Tema, atalhos e diagnóstico", "settings")
 
 -- ==========================================
 -- PÁGINA: ESP
@@ -2760,6 +2992,45 @@ makeSliderRow(espPage, 6, "Distância do ESP", 50, 1000,
 	function() return CONFIG.EspMaxDistance end,
 	function(v) CONFIG.EspMaxDistance = v end)
 makeStatsRow(espPage, 7)
+end
+
+-- ==========================================
+-- PÁGINA: AUTOMAÇÃO
+-- ==========================================
+do
+local fastPickupRefresh
+fastPickupRefresh = makeToggleRow(automationPage, 1, "Coleta rápida de loot/itens", "Reduz o tempo de segurar os prompts em até 4x",
+	function() return state.fastPickupEnabled end,
+	function(v) FastPickup.setEnabled(v) end)
+
+makeSegmentedRow(automationPage, 2, "Velocidade de coleta",
+	{
+		{ key = 1, label = "1x" },
+		{ key = 2, label = "2x" },
+		{ key = 3, label = "3x" },
+		{ key = 4, label = "4x" },
+	},
+	function() return CONFIG.FastPickupMultiplier end,
+	function(mult)
+		FastPickup.setMultiplier(mult)
+		if not state.fastPickupEnabled then
+			FastPickup.setEnabled(true)
+			fastPickupRefresh(true)
+		end
+	end)
+
+makeToggleRow(automationPage, 3, "Auto-pegar perto", "Segura automaticamente itens/loot próximos",
+	function() return state.autoPickupNearby end,
+	function(v)
+		FastPickup.setAutoNearby(v)
+		if v then
+			fastPickupRefresh(true)
+		end
+	end)
+
+makeSliderRow(automationPage, 4, "Distância do auto-pegar", 4, 30,
+	function() return CONFIG.AutoPickupRange end,
+	function(v) CONFIG.AutoPickupRange = v end)
 end
 
 -- ==========================================
@@ -2871,7 +3142,7 @@ end)
 end
 
 -- ==========================================
--- BOLINHA (aparece quando o hub é minimizado)
+-- BOLINHA
 -- ==========================================
 local bubbleGradient = create("UIGradient", { Rotation = 45 })
 local bubbleRing = stroke(Color3.new(1, 1, 1), 2, 0.6)
@@ -3292,11 +3563,21 @@ task.spawn(function()
 		espCardDesc.Text = active > 0
 			and (active .. (active == 1 and " categoria ativa" or " categorias ativas"))
 			or "Loot, criaturas e players"
+
+		if state.fastPickupEnabled then
+			autoCardDesc.Text = "Coleta " .. tostring(CONFIG.FastPickupMultiplier) .. "x"
+				.. (state.autoPickupNearby and " + auto-pegar" or "")
+		else
+			autoCardDesc.Text = "Coleta até 4x e auto-pegar"
+		end
+
 		visualCardDesc.Text = state.fullbrightEnabled and "Fullbright ligado" or "Fullbright desligado"
 
-		bubbleDot.Visible = state.espEnabled or state.fullbrightEnabled
+		bubbleDot.Visible = state.espEnabled or state.fullbrightEnabled or state.fastPickupEnabled or state.autoPickupNearby
 
-		local sig = (iconActive("esp") and 1 or 0) + (iconActive("visual") and 2 or 0)
+		local sig = (iconActive("esp") and 1 or 0)
+			+ (iconActive("automation") and 2 or 0)
+			+ (iconActive("visual") and 4 or 0)
 		if sig ~= lastIconSig then
 			lastIconSig = sig
 			refreshNav(true)
